@@ -87,7 +87,7 @@ DEFAULT_CONFIG = {
             "b_tree_index_keys": ["user_id", "agent_id", "run_id"]  # 非常重要！！！按照业务需求为payload中的需要的key创建 B-Tree 索引以加速过滤查询
         },
     },
-    # 谨慎开启图数据搜索功能，每次search会调用3次embedding，1次llm，慢到怀疑人生，语音交互场景不适用
+    # 谨慎开启图数据搜索功能，每次search会调用3次embedding，1次llm，慢到怀疑人生，语音交互场景需要优化
     # "graph_store": {
     #     "provider": "neo4j",
     #     "config": {"url": NEO4J_URI, "username": NEO4J_USERNAME, "password": NEO4J_PASSWORD},

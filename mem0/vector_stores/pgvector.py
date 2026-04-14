@@ -161,24 +161,24 @@ class PGVector(VectorStoreBase):
                     id UUID PRIMARY KEY,
                     vector vector({self.embedding_model_dims}),
                     payload JSONB,
-                    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
-                    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
+                    created_at TIMESTAMP WITH TIME ZONE,
+                    updated_at TIMESTAMP WITH TIME ZONE
                 );
                 
-                -- Create or replace trigger to auto-update updated_at
-                CREATE OR REPLACE FUNCTION update_{self.collection_name}_updated_at()
-                RETURNS TRIGGER AS $$
-                BEGIN
-                    NEW.updated_at = CURRENT_TIMESTAMP;
+                -- Create or replace trigger to auto-update timestamps
+                CREATE OR REPLACE FUNCTION set_timestamps_{self.collection_name}()
+                    RETURNS trigger AS $$
+                    BEGIN
+                    NEW.created_at := NULLIF(NEW.payload->>'created_at', '')::timestamptz;
+                    NEW.updated_at := NULLIF(NEW.payload->>'updated_at', '')::timestamptz;
                     RETURN NEW;
-                END;
-                $$ LANGUAGE plpgsql;
+                    END;
+                    $$ LANGUAGE plpgsql;
                 
-                DROP TRIGGER IF EXISTS {self.collection_name}_updated_at_trigger ON {self.collection_name};
-                CREATE TRIGGER {self.collection_name}_updated_at_trigger
-                    BEFORE UPDATE ON {self.collection_name}
+                CREATE TRIGGER trg_set_timestamps_{self.collection_name}
+                    BEFORE INSERT OR UPDATE ON {self.collection_name}
                     FOR EACH ROW
-                    EXECUTE FUNCTION update_{self.collection_name}_updated_at();
+                    EXECUTE FUNCTION set_timestamps_{self.collection_name}();
                 """
             )
             if self.use_diskann and self.embedding_model_dims < 2000:
