@@ -10,13 +10,14 @@ from fastapi.security import APIKeyHeader
 from pydantic import BaseModel, Field
 
 from mem0 import Memory
+from mem0 import AsyncMemory
 
 logging.basicConfig(level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s")
 
 # Load environment variables
 load_dotenv()
 
-ADMIN_API_KEY = os.environ.get("ADMIN_API_KEY", "")
+ADMIN_API_KEY = os.environ.get("ADMIN_API_KEY", "patchx")
 
 MIN_KEY_LENGTH = 16
 
@@ -40,6 +41,16 @@ POSTGRES_USER = os.environ.get("POSTGRES_USER", "postgres")
 POSTGRES_PASSWORD = os.environ.get("POSTGRES_PASSWORD", "postgres")
 POSTGRES_COLLECTION_NAME = os.environ.get("POSTGRES_COLLECTION_NAME", "memories")
 
+
+
+# POSTGRES_HOST = os.environ.get("POSTGRES_HOST", "postgres-460bae9aa91b-public.rds-pg.volces.com")
+# POSTGRES_PORT = int(os.environ.get("POSTGRES_PORT", "5432"))
+# POSTGRES_DB = os.environ.get("POSTGRES_DB", "mem0")
+# POSTGRES_USER = os.environ.get("POSTGRES_USER", "dbadmin")
+# POSTGRES_PASSWORD = os.environ.get("POSTGRES_PASSWORD", "MdXMPkaAwsJavi8q")
+# POSTGRES_COLLECTION_NAME = os.environ.get("POSTGRES_COLLECTION_NAME", "memories")
+
+
 NEO4J_URI = os.environ.get("NEO4J_URI", "bolt://neo4j:7687")
 NEO4J_USERNAME = os.environ.get("NEO4J_USERNAME", "neo4j")
 NEO4J_PASSWORD = os.environ.get("NEO4J_PASSWORD", "mem0graph")
@@ -49,7 +60,15 @@ MEMGRAPH_USERNAME = os.environ.get("MEMGRAPH_USERNAME", "memgraph")
 MEMGRAPH_PASSWORD = os.environ.get("MEMGRAPH_PASSWORD", "mem0graph")
 
 OPENAI_API_KEY = os.environ.get("OPENAI_API_KEY")
+OPENAI_BASE_URL = os.environ.get("OPENAI_BASE_URL")
+LLM_MODEL = os.environ.get("LLM_MODEL", "qwen3.5-flash")
 HISTORY_DB_PATH = os.environ.get("HISTORY_DB_PATH", "/app/history/history.db")
+
+EMBEDDING_URL = os.environ.get("EMBEDDING_URL", "http://183.147.142.103:8091/v1/")
+EMBEDDING_MODEL = os.environ.get("EMBEDDING_MODEL", "qwen3-embedding")
+EMBEDDING_DIM = int(os.environ.get("EMBEDDING_DIM", 768))
+
+
 
 DEFAULT_CONFIG = {
     "version": "v1.1",
@@ -62,19 +81,41 @@ DEFAULT_CONFIG = {
             "user": POSTGRES_USER,
             "password": POSTGRES_PASSWORD,
             "collection_name": POSTGRES_COLLECTION_NAME,
+            "embedding_model_dims": EMBEDDING_DIM, # 必须加上这一行配置与embedder的dim保持一致，否则会报错
+            "minconn": 15, 
+            "maxconn": 150, 
+            "b_tree_index_keys": ["user_id", "agent_id", "run_id"]  # 非常重要！！！按照业务需求为payload中的需要的key创建 B-Tree 索引以加速过滤查询
         },
     },
-    "graph_store": {
-        "provider": "neo4j",
-        "config": {"url": NEO4J_URI, "username": NEO4J_USERNAME, "password": NEO4J_PASSWORD},
+    # 谨慎开启图数据搜索功能，每次search会调用3次embedding，1次llm，慢到怀疑人生，语音交互场景不适用
+    # "graph_store": {
+    #     "provider": "neo4j",
+    #     "config": {"url": NEO4J_URI, "username": NEO4J_USERNAME, "password": NEO4J_PASSWORD},
+    # },
+    "llm": {"provider": "openai", 
+            "config": {
+                "api_key": OPENAI_API_KEY, 
+                "openai_base_url": OPENAI_BASE_URL,
+                "temperature": 0.8, 
+                "model": LLM_MODEL
+            }
     },
-    "llm": {"provider": "openai", "config": {"api_key": OPENAI_API_KEY, "temperature": 0.2, "model": "gpt-4.1-nano-2025-04-14"}},
-    "embedder": {"provider": "openai", "config": {"api_key": OPENAI_API_KEY, "model": "text-embedding-3-small"}},
+    "embedder": {
+        "provider": "openai", 
+        "config": {
+            "openai_base_url":EMBEDDING_URL,
+            "model": EMBEDDING_MODEL,
+            "embedding_dims": EMBEDDING_DIM
+        }
+    },
     "history_db_path": HISTORY_DB_PATH,
 }
 
 
 MEMORY_INSTANCE = Memory.from_config(DEFAULT_CONFIG)
+# 异步的实例
+MEMORY_INSTANCE_ASYNC: Optional[AsyncMemory] = None
+
 
 app = FastAPI(
     title="Mem0 REST APIs",
@@ -130,8 +171,16 @@ class SearchRequest(BaseModel):
     run_id: Optional[str] = None
     agent_id: Optional[str] = None
     filters: Optional[Dict[str, Any]] = None
+    metadata_filters: Optional[Dict[str, Any]] = None
     limit: Optional[int] = Field(None, description="Maximum number of results to return.")
     threshold: Optional[float] = Field(None, description="Minimum similarity score for results.")
+
+
+@app.on_event("startup")
+async def init_async_memory():
+    global MEMORY_INSTANCE_ASYNC
+    MEMORY_INSTANCE_ASYNC = await AsyncMemory.from_config(DEFAULT_CONFIG)
+    logging.info("AsyncMemory instance initialized")
 
 
 @app.post("/configure", summary="Configure Mem0")
@@ -147,6 +196,8 @@ def add_memory(memory_create: MemoryCreate, _api_key: Optional[str] = Depends(ve
     """Store new memories."""
     if not any([memory_create.user_id, memory_create.agent_id, memory_create.run_id]):
         raise HTTPException(status_code=400, detail="At least one identifier (user_id, agent_id, run_id) is required.")
+    
+    logging.info(f"memory_create : {memory_create}\n ====================================\n")
 
     params = {k: v for k, v in memory_create.model_dump().items() if v is not None and k != "messages"}
     try:
@@ -154,6 +205,23 @@ def add_memory(memory_create: MemoryCreate, _api_key: Optional[str] = Depends(ve
         return JSONResponse(content=response)
     except Exception as e:
         logging.exception("Error in add_memory:")  # This will log the full traceback
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/memories_async", summary="Create memories asynchronously")
+async def add_memory_async(memory_create: MemoryCreate, _api_key: Optional[str] = Depends(verify_api_key)):
+    """Store new memories asynchronously."""
+    if not any([memory_create.user_id, memory_create.agent_id, memory_create.run_id]):
+        raise HTTPException(status_code=400, detail="At least one identifier (user_id, agent_id, run_id) is required.")
+    
+    logging.info(f"memory_create_async messages : {memory_create.messages}\n ====================================\n")
+
+    params = {k: v for k, v in memory_create.model_dump().items() if v is not None and k != "messages"}
+    try:
+        response = await MEMORY_INSTANCE_ASYNC.add(messages=[m.model_dump() for m in memory_create.messages], **params)
+        return JSONResponse(content=response)
+    except Exception as e:
+        logging.exception("Error in add_memory_async:")  # This will log the full traceback
         raise HTTPException(status_code=500, detail=str(e))
 
 
@@ -195,6 +263,17 @@ def search_memories(search_req: SearchRequest, _api_key: Optional[str] = Depends
         return MEMORY_INSTANCE.search(query=search_req.query, **params)
     except Exception as e:
         logging.exception("Error in search_memories:")
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/search_async", summary="Search memories (async)")
+async def search_memories_async(search_req: SearchRequest, _api_key: Optional[str] = Depends(verify_api_key)):
+    """Search for memories based on a query asynchronously."""
+    try:
+        params = {k: v for k, v in search_req.model_dump().items() if v is not None and k != "query"}
+        return await MEMORY_INSTANCE_ASYNC.search(query=search_req.query, **params)
+    except Exception as e:
+        logging.exception("Error in search_memories_async:")
         raise HTTPException(status_code=500, detail=str(e))
 
 

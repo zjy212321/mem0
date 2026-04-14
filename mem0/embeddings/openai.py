@@ -46,7 +46,7 @@ class OpenAIEmbedding(EmbeddingBase):
             self.client.embeddings.create(
                 input=[text],
                 model=self.config.model,
-                dimensions=self.config.embedding_dims,
+                # dimensions=self.config.embedding_dims, # 注销此行公司调用的接口不需要传embedding_dims参数，会报错
                 encoding_format="float",
             )
             .data[0]

@@ -6,68 +6,112 @@ services:
       context: ..  # Set context to parent directory
       dockerfile: server/dev.Dockerfile
     ports:
-      - "8888:8000"
+      # - "8888:8000" # 端口被占用
+      - "8890:8000" 
     env_file:
       - .env
+    restart: unless-stopped
     networks:
       - mem0_network
     volumes:
       - ./history:/app/history      # History db location. By default, it creates a history.db file on the server folder
       - .:/app                      # Server code. This allows to reload the app when the server code is updated
       - ../mem0:/app/packages/mem0  # Mem0 library. This allows to reload the app when the library code is updated
+      - /etc/localtime:/etc/localtime:ro   # 宿主机时间同步
+      - /etc/timezone:/etc/timezone:ro     # 宿主机时区同步
     depends_on:
       postgres:
         condition: service_healthy
-      neo4j:
-        condition: service_healthy
-    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload  # Enable auto-reload
+      # neo4j:
+      #   condition: service_healthy
+    command: uvicorn main:app --host 0.0.0.0 --port 8000 --reload # --workers 8  # Enable auto-reload
     environment:
       - PYTHONDONTWRITEBYTECODE=1  # Prevents Python from writing .pyc files
       - PYTHONUNBUFFERED=1  # Ensures Python output is sent straight to terminal
 
+  # postgres:
+  #     image: ankane/pgvector:v0.5.1
+  #     restart: unless-stopped
+  #     shm_size: "128mb" # Increase this if vacuuming fails with a "no space left on device" error
+  #     networks:
+  #       - mem0_network
+  #     environment:
+  #       - POSTGRES_USER=postgres
+  #       - POSTGRES_PASSWORD=postgres
+  #     healthcheck:
+  #       test: ["CMD", "pg_isready", "-q", "-d", "postgres", "-U", "postgres"]
+  #       interval: 5s
+  #       timeout: 5s
+  #       retries: 5
+  #     volumes:
+  #       # - /mnt/disk2/mem0_data/postgres_db:/var/lib/postgresql/data
+  #       - /home/zhaojieying/mem0_data/postgres_db:/var/lib/postgresql/data # 将数据放在固态硬盘的路径下，提升性能
+  #     ports:
+  #       - "8432:5432"
+
   postgres:
-      image: ankane/pgvector:v0.5.1
-      restart: on-failure
-      shm_size: "128mb" # Increase this if vacuuming fails with a "no space left on device" error
-      networks:
-        - mem0_network
-      environment:
-        - POSTGRES_USER=postgres
-        - POSTGRES_PASSWORD=postgres
-      healthcheck:
-        test: ["CMD", "pg_isready", "-q", "-d", "postgres", "-U", "postgres"]
-        interval: 5s
-        timeout: 5s
-        retries: 5
-      volumes:
-        - postgres_db:/var/lib/postgresql/data
-      ports:
-        - "8432:5432"
-  neo4j:
-    image: neo4j:5.26.4
+    image: ankane/pgvector:v0.5.1
+    restart: unless-stopped
+    shm_size: "8gb"   # ⚠️ 重要：从 128mb 提升
+    command: >
+      postgres
+      -c max_connections=200
+      -c shared_buffers=120GB
+      -c work_mem=64MB
+      -c maintenance_work_mem=8GB
+      -c effective_cache_size=350GB
+      -c max_worker_processes=128
+      -c max_parallel_workers=64
+      -c max_parallel_workers_per_gather=8
+      -c wal_buffers=256MB
+      -c checkpoint_completion_target=0.9
+      -c random_page_cost=1.1
+      -c effective_io_concurrency=200
     networks:
       - mem0_network
-    healthcheck:
-      test: wget http://localhost:7687 || exit 1
-      interval: 1s
-      timeout: 10s
-      retries: 20
-      start_period: 90s
-    ports:
-      - "8474:7474" # HTTP
-      - "8687:7687" # Bolt
-    volumes:
-      - neo4j_data:/data
     environment:
-      - NEO4J_AUTH=neo4j/mem0graph
-      - NEO4J_PLUGINS=["apoc"]  # Add this line to install APOC
-      - NEO4J_apoc_export_file_enabled=true
-      - NEO4J_apoc_import_file_enabled=true
-      - NEO4J_apoc_import_file_use__neo4j__config=true
+      - POSTGRES_USER=postgres
+      - POSTGRES_PASSWORD=postgres
+    healthcheck:
+      test: ["CMD", "pg_isready", "-q", "-d", "postgres", "-U", "postgres"]
+      interval: 5s
+      timeout: 5s
+      retries: 5
+    volumes:
+      - /home/zhaojieying/mem0_data/postgres_db:/var/lib/postgresql/data
+      - /etc/localtime:/etc/localtime:ro   # 宿主机时间同步
+      - /etc/timezone:/etc/timezone:ro     # 宿主机时区同步
+    ports:
+      - "8432:5432"
 
-volumes:
-  neo4j_data:
-  postgres_db:
+  # neo4j:
+  #   image: neo4j:5.26.4
+  #   restart: unless-stopped
+  #   networks:
+  #     - mem0_network
+  #   healthcheck:
+  #     test: wget http://localhost:7687 || exit 1
+  #     interval: 1s
+  #     timeout: 10s
+  #     retries: 20
+  #     start_period: 90s
+  #   ports:
+  #     - "8474:7474" # HTTP
+  #     - "8687:7687" # Bolt
+  #   volumes:
+  #     - /mnt/disk2/mem0_data/neo4j_data:/data
+        # - /etc/localtime:/etc/localtime:ro   # 宿主机时间同步
+        # - /etc/timezone:/etc/timezone:ro     # 宿主机时区同步
+  #   environment:
+  #     - NEO4J_AUTH=neo4j/mem0graph
+  #     - NEO4J_PLUGINS=["apoc"]  # Add this line to install APOC
+  #     - NEO4J_apoc_export_file_enabled=true
+  #     - NEO4J_apoc_import_file_enabled=true
+  #     - NEO4J_apoc_import_file_use__neo4j__config=true
+
+# volumes:
+#   neo4j_data:
+#   postgres_db:
 
 networks:
   mem0_network:

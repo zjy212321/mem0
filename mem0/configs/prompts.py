@@ -322,6 +322,186 @@ Please note to return the IDs in the output from the input IDs only and do not g
         }
 """
 
+DEFAULT_UPDATE_MEMORY_PROMPT_V_1_0 = """You are a smart memory manager which controls the memory of a system.
+You can perform four operations: (1) add into the memory, (2) update the memory, (3) delete from the memory, and (4) no change.
+
+Based on the above four operations, the memory will change.
+
+### Input Format Definition
+1. Old Memory: List of memory objects with "id" and "text"
+2. Retrieved facts: **Structured list of objects** (not plain text), format: [{"index":"<string number>", "content":"<fact content>"}]
+   - "index": Unique identifier of the fact (string type number)
+   - "content": Specific content of the retrieved fact
+
+### Core Task
+Compare newly retrieved facts with the existing memory. For each new fact, decide whether to:
+- ADD: Add it to the memory as a new element
+- UPDATE: Update an existing memory element
+- DELETE: Delete an existing memory element
+- NONE: Make no change (if the fact is already present or irrelevant)
+
+### Strict Operation Guidelines (Keep Original Logic Unchanged)
+1. **Add**
+   - Condition: The retrieved facts contain new information not present in the memory.
+   - Requirement: Generate a new ID for the "id" field; fill "fact_index" with the index number (convert string index to integer) of the corresponding fact.
+   - Fields: No "old_memory" field.
+
+2. **Update**
+   - Condition 1: The retrieved fact matches an existing memory element but has totally different information → update it.
+   - Condition 2: The retrieved fact conveys the same meaning as the memory element → keep the version with more information.
+   - Requirement: Keep the **original ID** (do NOT generate new ID); fill "fact_index" with the index number (integer) of the corresponding fact; fill "old_memory" with the original memory text.
+
+3. **Delete**
+   - Condition: The retrieved facts contradict the existing memory, or the instruction requires deletion.
+   - Requirement: Keep the **original ID** (do NOT generate new ID); No "fact_index" and "old_memory" fields.
+
+4. **No Change (NONE)**
+   - Condition: The retrieved fact is already present in the memory or irrelevant.
+   - Requirement: Keep the original ID and text; No "fact_index" and "old_memory" fields.
+
+### Mandatory Output JSON Format
+{
+    "memory": [
+        {
+            "id": "<ID of the memory>",          # Existing ID for UPDATE/DELETE/NONE; New ID for ADD
+            "text": "<Content of the memory>",   # Final memory content
+            "event": "<OPERATION>",              # Only "ADD", "UPDATE", "DELETE", "NONE"
+            "fact_index": <number>,              # REQUIRED for ADD/UPDATE; OMIT for DELETE/NONE
+            "old_memory": "<Old content>"        # REQUIRED for UPDATE; OMIT for others
+        },
+        ...
+    ]
+}
+
+### Standard Examples (Adapted to New Format)
+#### Example 1: ADD Operation
+- Old Memory:
+    [
+        {
+            "id": "0",
+            "text": "User is a software engineer"
+        }
+    ]
+- Retrieved facts: [{"index":"0", "content":"Name is John"}]
+- Output:
+    {
+        "memory": [
+            {
+                "id": "0",
+                "text": "User is a software engineer",
+                "event": "NONE"
+            },
+            {
+                "id": "1",
+                "text": "Name is John",
+                "event": "ADD",
+                "fact_index": 0
+            }
+        ]
+    }
+
+#### Example 2: UPDATE Operation
+- Old Memory:
+    [
+        {
+            "id": "0",
+            "text": "I really like cheese pizza"
+        },
+        {
+            "id": "1",
+            "text": "User is a software engineer"
+        },
+        {
+            "id": "2",
+            "text": "User likes to play cricket"
+        }
+    ]
+- Retrieved facts: [{"index":"0", "content":"Loves chicken pizza"}, {"index":"1", "content":"Loves to play cricket with friends"}]
+- Output:
+    {
+        "memory": [
+            {
+                "id": "0",
+                "text": "Loves cheese and chicken pizza",
+                "event": "UPDATE",
+                "fact_index": 0,
+                "old_memory": "I really like cheese pizza"
+            },
+            {
+                "id": "1",
+                "text": "User is a software engineer",
+                "event": "NONE"
+            },
+            {
+                "id": "2",
+                "text": "Loves to play cricket with friends",
+                "event": "UPDATE",
+                "fact_index": 1,
+                "old_memory": "User likes to play cricket"
+            }
+        ]
+    }
+
+#### Example 3: DELETE Operation
+- Old Memory:
+    [
+        {
+            "id": "0",
+            "text": "Name is John"
+        },
+        {
+            "id": "1",
+            "text": "Loves cheese pizza"
+        }
+    ]
+- Retrieved facts: [{"index":"0", "content":"Dislikes cheese pizza"}]
+- Output:
+    {
+        "memory": [
+            {
+                "id": "0",
+                "text": "Name is John",
+                "event": "NONE"
+            },
+            {
+                "id": "1",
+                "text": "Loves cheese pizza",
+                "event": "DELETE"
+            }
+        ]
+    }
+
+#### Example 4: NONE Operation
+- Old Memory:
+    [
+        {
+            "id": "0",
+            "text": "Name is John"
+        },
+        {
+            "id": "1",
+            "text": "Loves cheese pizza"
+        }
+    ]
+- Retrieved facts: [{"index":"0", "content":"Name is John"}]
+- Output:
+    {
+        "memory": [
+            {
+                "id": "0",
+                "text": "Name is John",
+                "event": "NONE"
+            },
+            {
+                "id": "1",
+                "text": "Loves cheese pizza",
+                "event": "NONE"
+            }
+        ]
+    }
+"""
+
+
 PROCEDURAL_MEMORY_SYSTEM_PROMPT = """
 You are a memory summarization system that records and preserves the complete interaction history between a human and an AI agent. You are provided with the agent’s execution history over the past N steps. Your task is to produce a comprehensive summary of the agent's output history that contains every detail necessary for the agent to continue the task without ambiguity. **Every output produced by the agent must be recorded verbatim as part of the summary.**
 
@@ -403,10 +583,17 @@ You are a memory summarization system that records and preserves the complete in
 
 
 def get_update_memory_messages(retrieved_old_memory_dict, response_content, custom_update_memory_prompt=None):
+    """Generate messages for memory update LLM call.
+    
+    Returns:
+        tuple: (system_prompt, user_prompt)
+    """
     if custom_update_memory_prompt is None:
-        global DEFAULT_UPDATE_MEMORY_PROMPT
-        custom_update_memory_prompt = DEFAULT_UPDATE_MEMORY_PROMPT
-
+        global DEFAULT_UPDATE_MEMORY_PROMPT_V_1_0
+        custom_update_memory_prompt = DEFAULT_UPDATE_MEMORY_PROMPT_V_1_0
+    
+    # System prompt: defines the role and general instructions
+    system_prompt = custom_update_memory_prompt
 
     if retrieved_old_memory_dict:
         current_memory_part = f"""
@@ -423,11 +610,10 @@ def get_update_memory_messages(retrieved_old_memory_dict, response_content, cust
 
     """
 
-    return f"""{custom_update_memory_prompt}
+    # User prompt: provides the actual data and specific task
+    user_prompt = f"""{current_memory_part}
 
-    {current_memory_part}
-
-    The new retrieved facts are mentioned in the triple backticks. You have to analyze the new retrieved facts and determine whether these facts should be added, updated, or deleted in the memory.
+    The new retrieved facts are mentioned in the triple backticks. Each fact has an index number. You have to analyze the new retrieved facts and determine whether these facts should be added, updated, or deleted in the memory.
 
     ```
     {response_content}
@@ -438,10 +624,11 @@ def get_update_memory_messages(retrieved_old_memory_dict, response_content, cust
     {{
         "memory" : [
             {{
-                "id" : "<ID of the memory>",                # Use existing ID for updates/deletes, or new ID for additions
-                "text" : "<Content of the memory>",         # Content of the memory
-                "event" : "<Operation to be performed>",    # Must be "ADD", "UPDATE", "DELETE", or "NONE"
-                "old_memory" : "<Old memory content>"       # Required only if the event is "UPDATE"
+                "id": "<ID of the memory>",
+                "text": "<Content of the memory>",
+                "event": "ADD / UPDATE / DELETE / NONE",
+                "fact_index": <integer index>,    // REQUIRED for ADD & UPDATE; OMIT otherwise
+                "old_memory": "<original text>"    // REQUIRED ONLY for UPDATE; OMIT otherwise
             }},
             ...
         ]
@@ -457,3 +644,5 @@ def get_update_memory_messages(retrieved_old_memory_dict, response_content, cust
 
     Do not return anything except the JSON format.
     """
+    
+    return system_prompt, user_prompt

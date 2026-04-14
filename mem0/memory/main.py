@@ -1501,7 +1501,7 @@ class AsyncMemory(MemoryBase):
             messages = parse_vision_messages(messages)
 
         vector_store_task = asyncio.create_task(
-            self._add_to_vector_store(messages, processed_metadata, effective_filters, infer)
+            self._add_to_vector_store(messages, processed_metadata, effective_filters, infer, prompt)
         )
         graph_task = asyncio.create_task(self._add_to_graph(messages, effective_filters))
 
@@ -1521,6 +1521,7 @@ class AsyncMemory(MemoryBase):
         metadata: dict,
         effective_filters: dict,
         infer: bool,
+        prompt: Optional[str] = None,
     ):
         if not infer:
             returned_memories = []
@@ -1559,7 +1560,10 @@ class AsyncMemory(MemoryBase):
             return returned_memories
 
         parsed_messages = parse_messages(messages)
-        if self.config.custom_fact_extraction_prompt:
+        if prompt: # 使用自定义提示词（通过add方法直接传入），优先级最高
+            system_prompt = prompt
+            user_prompt = f"Input:\n{parsed_messages}"
+        elif self.config.custom_fact_extraction_prompt:# 使用自定义提示词（通过config文件配置），优先级次之
             system_prompt = self.config.custom_fact_extraction_prompt
             user_prompt = f"Input:\n{parsed_messages}"
         else:
@@ -1567,28 +1571,33 @@ class AsyncMemory(MemoryBase):
             # and role types in messages
             is_agent_memory = self._should_use_agent_memory_extraction(messages, metadata)
             system_prompt, user_prompt = get_fact_retrieval_messages(parsed_messages, is_agent_memory)
+        
 
         # Ensure 'json' appears in prompts for json_object response format compatibility
         system_prompt, user_prompt = ensure_json_instruction(system_prompt, user_prompt)
-
+        logger.info(f"-------- Starting LLM call for memory extraction. \nPrompt: {system_prompt} \nUser Prompt: {user_prompt}")
+        start_time = datetime.now()
         response = await asyncio.to_thread(
             self.llm.generate_response,
             messages=[{"role": "system", "content": system_prompt}, {"role": "user", "content": user_prompt}],
             response_format={"type": "json_object"},
         )
+        logger.info(f"-------- LLM call for memory extraction completed. Timecost: {datetime.now() - start_time} seconds")
         try:
+            logger.info(f"Trying direct JSON parsing: {response}") 
             response = remove_code_blocks(response)
             if not response.strip():
-                new_retrieved_facts = []
+                new_retrieved_facts = [] 
             else:
                 try:
                     # First try direct JSON parsing
+                    logger.info(f"after remove_code_blocks: {response}")
                     new_retrieved_facts = json.loads(response, strict=False)["facts"]
                 except json.JSONDecodeError:
                     # Try extracting JSON from response using built-in function
                     extracted_json = extract_json(response)
                     new_retrieved_facts = json.loads(extracted_json, strict=False)["facts"]
-                new_retrieved_facts = normalize_facts(new_retrieved_facts)
+                # new_retrieved_facts = normalize_facts(new_retrieved_facts)
         except Exception as e:
             logger.error(f"Error in new_retrieved_facts: {e}")
             new_retrieved_facts = []
@@ -1607,7 +1616,27 @@ class AsyncMemory(MemoryBase):
             search_filters["agent_id"] = effective_filters["agent_id"]
         if effective_filters.get("run_id"):
             search_filters["run_id"] = effective_filters["run_id"]
-
+            
+        # Process facts to handle both old and new formats
+        processed_facts = []
+        fact_metadata_map = {}  # Map from fact index to metadata
+        indexed_facts = []  # Facts with index numbers for LLM prompt
+        
+        for idx, item in enumerate(new_retrieved_facts):
+            if isinstance(item, dict) and "content" in item:
+                # New format: dictionary with content and metadata
+                content = item.get("content")
+                if content:
+                    processed_facts.append(content)
+                    # Store metadata by index instead of content
+                    fact_metadata_map[str(idx)] = {k: v for k, v in item.items() if k != "content"}
+                    indexed_facts.append({"index": idx, "content": content})
+            else:
+                # Old format: plain string or dict with fact/text key
+                processed_facts.append(item)
+                fact_metadata_map[str(idx)] = {}  # No extra metadata
+                indexed_facts.append({"index": idx, "content": item})
+                
         async def process_fact_for_search(new_mem_content):
             embeddings = await asyncio.to_thread(self.embedding_model.embed, new_mem_content, "add")
             new_message_embeddings[new_mem_content] = embeddings
@@ -1620,7 +1649,7 @@ class AsyncMemory(MemoryBase):
             )
             return [{"id": mem.id, "text": mem.payload.get("data", "")} for mem in existing_mems]
 
-        search_tasks = [process_fact_for_search(fact) for fact in new_retrieved_facts]
+        search_tasks = [process_fact_for_search(fact) for fact in processed_facts]
         search_results_list = await asyncio.gather(*search_tasks)
         for result_group in search_results_list:
             retrieved_old_memory.extend(result_group)
@@ -1636,13 +1665,18 @@ class AsyncMemory(MemoryBase):
             retrieved_old_memory[idx]["id"] = str(idx)
 
         if new_retrieved_facts:
-            function_calling_prompt = get_update_memory_messages(
-                retrieved_old_memory, new_retrieved_facts, self.config.custom_update_memory_prompt
+            # Pass indexed facts to LLM so it can reference facts by index
+            system_prompt, user_prompt = get_update_memory_messages(
+                retrieved_old_memory, indexed_facts, self.config.custom_update_memory_prompt
             )
+            logger.info(f"-------- Compare memories with LLM. \nPrompt: {system_prompt} \nUser Prompt: {user_prompt}")
             try:
                 response = await asyncio.to_thread(
                     self.llm.generate_response,
-                    messages=[{"role": "user", "content": function_calling_prompt}],
+                    messages=[
+                        {"role": "system", "content": system_prompt},
+                        {"role": "user", "content": user_prompt},
+                    ],
                     response_format={"type": "json_object"},
                 )
             except Exception as e:
@@ -1673,21 +1707,37 @@ class AsyncMemory(MemoryBase):
                     event_type = resp.get("event")
 
                     if event_type == "ADD":
+                        # Get fact_index from response and retrieve metadata
+                        fact_index = resp.get("fact_index")
+                        fact_metadata = fact_metadata_map.get(str(fact_index), {}) if fact_index is not None else {}
+                        print("ADD MEMORY:")
+                        print(f"fact_index: {fact_index}, fact_metadata: {fact_metadata}")
+                        combined_metadata = deepcopy(metadata)
+                        combined_metadata.update(fact_metadata)
+                        
                         task = asyncio.create_task(
                             self._create_memory(
                                 data=action_text,
                                 existing_embeddings=new_message_embeddings,
-                                metadata=deepcopy(metadata),
+                                metadata=combined_metadata,
                             )
                         )
                         memory_tasks.append((task, resp, "ADD", None))
                     elif event_type == "UPDATE":
+                        # Get fact_index from response and retrieve metadata
+                        fact_index = resp.get("fact_index")
+                        fact_metadata = fact_metadata_map.get(str(fact_index), {}) if fact_index is not None else {}
+                        print("UPDATE MEMORY:")
+                        print(f"fact_index: {fact_index}, fact_metadata: {fact_metadata}")
+                        combined_metadata = deepcopy(metadata)
+                        combined_metadata.update(fact_metadata)
+                        
                         task = asyncio.create_task(
                             self._update_memory(
                                 memory_id=temp_uuid_mapping[resp["id"]],
                                 data=action_text,
                                 existing_embeddings=new_message_embeddings,
-                                metadata=deepcopy(metadata),
+                                metadata=combined_metadata,
                             )
                         )
                         memory_tasks.append((task, resp, "UPDATE", temp_uuid_mapping[resp["id"]]))

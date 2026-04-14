@@ -29,6 +29,8 @@ class OpenAIConfig(BaseLlmConfig):
         site_url: Optional[str] = None,
         app_name: Optional[str] = None,
         store: bool = False,
+        # Timeout configuration (in seconds)
+        timeout: Optional[float] = None,  # Default: SDK default (10 min read timeout)
         # Response monitoring callback
         response_callback: Optional[Callable[[Any, dict, dict], None]] = None,
     ):
@@ -51,6 +53,8 @@ class OpenAIConfig(BaseLlmConfig):
             openrouter_base_url: OpenRouter base URL, defaults to None
             site_url: Site URL for OpenRouter, defaults to None
             app_name: Application name for OpenRouter, defaults to None
+            timeout: Request timeout in seconds. Default: None (SDK default: 10 min read timeout).
+                    Recommended: 60.0 for normal use, 120.0 for long responses.
             response_callback: Optional callback for monitoring LLM responses.
         """
         # Initialize base parameters
@@ -74,6 +78,7 @@ class OpenAIConfig(BaseLlmConfig):
         self.site_url = site_url
         self.app_name = app_name
         self.store = store
+        self.timeout = timeout
 
         # Response monitoring
         self.response_callback = response_callback

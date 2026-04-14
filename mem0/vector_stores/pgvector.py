@@ -53,6 +53,7 @@ class PGVector(VectorStoreBase):
         sslmode=None,
         connection_string=None,
         connection_pool=None,
+        b_tree_index_keys: Optional[List[str]] = None, # 新增
     ):
         """
         Initialize the PGVector database.
@@ -72,12 +73,15 @@ class PGVector(VectorStoreBase):
             sslmode (str, optional): SSL mode for PostgreSQL connection (e.g., 'require', 'prefer', 'disable')
             connection_string (str, optional): PostgreSQL connection string (overrides individual connection parameters)
             connection_pool (Any, optional): psycopg2 connection pool object (overrides connection string and individual parameters)
+            b_tree_index_keys (List[str], optional): List of payload keys to create B-Tree indexes on for faster filtering
         """
         self.collection_name = collection_name
         self.use_diskann = diskann
         self.use_hnsw = hnsw
         self.embedding_model_dims = embedding_model_dims
         self.connection_pool = None
+        self.b_tree_index_keys = b_tree_index_keys
+
 
         # Connection setup with priority: connection_pool > connection_string > individual parameters
         if connection_pool is not None:
@@ -156,8 +160,25 @@ class PGVector(VectorStoreBase):
                 CREATE TABLE IF NOT EXISTS {self.collection_name} (
                     id UUID PRIMARY KEY,
                     vector vector({self.embedding_model_dims}),
-                    payload JSONB
+                    payload JSONB,
+                    created_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP,
+                    updated_at TIMESTAMP WITH TIME ZONE DEFAULT CURRENT_TIMESTAMP
                 );
+                
+                -- Create or replace trigger to auto-update updated_at
+                CREATE OR REPLACE FUNCTION update_{self.collection_name}_updated_at()
+                RETURNS TRIGGER AS $$
+                BEGIN
+                    NEW.updated_at = CURRENT_TIMESTAMP;
+                    RETURN NEW;
+                END;
+                $$ LANGUAGE plpgsql;
+                
+                DROP TRIGGER IF EXISTS {self.collection_name}_updated_at_trigger ON {self.collection_name};
+                CREATE TRIGGER {self.collection_name}_updated_at_trigger
+                    BEFORE UPDATE ON {self.collection_name}
+                    FOR EACH ROW
+                    EXECUTE FUNCTION update_{self.collection_name}_updated_at();
                 """
             )
             if self.use_diskann and self.embedding_model_dims < 2000:
@@ -179,6 +200,26 @@ class PGVector(VectorStoreBase):
                     USING hnsw (vector vector_cosine_ops)
                     """
                 )
+
+            # 1. 为 payload 整体创建 GIN 索引
+            cur.execute(
+                f"""
+                CREATE INDEX IF NOT EXISTS {self.collection_name}_payload_gin_idx
+                ON {self.collection_name}
+                USING GIN (payload);
+                """
+            )
+
+            # 2. 为 payload 中的指定 key 创建 B-Tree 索引
+            if self.b_tree_index_keys:
+                for key in self.b_tree_index_keys:
+                    cur.execute(
+                        f"""
+                        CREATE INDEX IF NOT EXISTS {self.collection_name}_{key}_btree_idx
+                        ON {self.collection_name}
+                        ((payload ->> '{key}'));
+                        """
+                    )
 
     def insert(self, vectors: list[list[float]], payloads=None, ids=None) -> None:
         logger.info(f"Inserting {len(vectors)} vectors into collection {self.collection_name}")
